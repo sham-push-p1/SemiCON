@@ -2,15 +2,18 @@
 """
 Standalone evaluation script for the joint SR + denoising submission.
 
+KLA test data format: single-channel .npy arrays (float32), e.g.
+    Test_NoisyLR/NoisyLR/000000.npy   (128x128, values can exceed [0,1])
+
 Usage:
-    python eval_script.py --input_dir /path/to/test_images --output_dir /path/to/save_outputs \
+    python eval_script.py --input_dir raw_data/Test_NoisyLR/NoisyLR --output_dir ./test_output \
         --checkpoint ./checkpoints/best.pt [--scale 2] [--fp16] [--batch_size 8]
 
 Requirements:
     - No manual edits needed. All configuration via CLI args.
-    - Runs end-to-end: load model -> read images -> restore -> write images.
+    - Runs end-to-end: load model -> read .npy -> restore -> write .npy.
     - Timed externally (wall clock covers model load, I/O, and inference),
-      so this script minimizes overhead: batched inference, fast image I/O,
+      so this script minimizes overhead: batched inference, fast I/O,
       optional FP16/TorchScript execution.
 """
 
@@ -21,41 +24,31 @@ import glob
 
 import numpy as np
 import torch
-import cv2
 
 from model import RestorationNet
 
 
-IMG_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+def list_npy(input_dir):
+    files = glob.glob(os.path.join(input_dir, "*.npy"))
+    return sorted(files)
 
 
-def list_images(input_dir):
-    files = []
-    for ext in IMG_EXTENSIONS:
-        files.extend(glob.glob(os.path.join(input_dir, f"*{ext}")))
-        files.extend(glob.glob(os.path.join(input_dir, f"*{ext.upper()}")))
-    return sorted(set(files))
+def load_npy_to_tensor(path):
+    """(H, W) float32 .npy -> (1, H, W) tensor. Values kept as-is (can exceed [0,1])."""
+    arr = np.load(path).astype(np.float32)
+    return torch.from_numpy(arr).unsqueeze(0)
 
 
-def load_image_bgr_to_tensor(path):
-    """Fast image read via OpenCV, BGR->RGB, HWC uint8 -> CHW float32 [0,1] tensor."""
-    img = cv2.imread(path, cv2.IMREAD_COLOR)  # BGR, uint8
-    if img is None:
-        raise RuntimeError(f"Failed to read image: {path}")
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    tensor = torch.from_numpy(img).permute(2, 0, 1).float() / 255.0
-    return tensor
-
-
-def tensor_to_bgr_uint8(tensor):
-    """CHW float32 [0,1] tensor -> HWC uint8 BGR numpy array for cv2.imwrite."""
-    arr = tensor.clamp(0, 1).mul(255).round().byte().permute(1, 2, 0).cpu().numpy()
-    arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-    return arr
+def tensor_to_npy(tensor):
+    """(1, H, W) or (H, W) float32 tensor -> (H, W) float32 numpy array, clamped to [0,1]
+    since the network output is the final restored (clean) image."""
+    if tensor.dim() == 3:
+        tensor = tensor.squeeze(0)
+    return tensor.clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
 
 
 def build_model(checkpoint_path, device, base_channels=48, scale=2):
-    model = RestorationNet(in_channels=3, base_channels=base_channels, scale=scale)
+    model = RestorationNet(in_channels=1, base_channels=base_channels, scale=scale)
     if checkpoint_path is not None and os.path.exists(checkpoint_path):
         ckpt = torch.load(checkpoint_path, map_location=device)
         state = ckpt["model_state"] if "model_state" in ckpt else ckpt
@@ -89,22 +82,22 @@ def main():
     if use_fp16:
         model.half()
 
-    image_paths = list_images(args.input_dir)
-    if len(image_paths) == 0:
-        raise RuntimeError(f"No images found in {args.input_dir}")
-    print(f"found {len(image_paths)} images")
+    file_paths = list_npy(args.input_dir)
+    if len(file_paths) == 0:
+        raise RuntimeError(f"No .npy files found in {args.input_dir}")
+    print(f"found {len(file_paths)} .npy files")
 
     t_load_done = time.time()
 
     processed = 0
     with torch.no_grad():
-        for i in range(0, len(image_paths), args.batch_size):
-            batch_paths = image_paths[i : i + args.batch_size]
+        for i in range(0, len(file_paths), args.batch_size):
+            batch_paths = file_paths[i : i + args.batch_size]
 
             # NOTE: assumes uniform resolution within a batch (per the problem's
             # fixed scale pairs, 256x256 or 128x128). If input resolutions vary,
-            # fall back to batch_size=1 processing.
-            tensors = [load_image_bgr_to_tensor(p) for p in batch_paths]
+            # falls back to batch_size=1 processing for that chunk.
+            tensors = [load_npy_to_tensor(p) for p in batch_paths]
             shapes = {t.shape for t in tensors}
 
             if len(shapes) == 1:
@@ -113,9 +106,9 @@ def main():
                     batch = batch.half()
                 out = model(batch)
                 for j, p in enumerate(batch_paths):
-                    out_img = tensor_to_bgr_uint8(out[j].float())
+                    out_arr = tensor_to_npy(out[j].float())
                     out_name = os.path.join(args.output_dir, os.path.basename(p))
-                    cv2.imwrite(out_name, out_img)
+                    np.save(out_name, out_arr)
                     processed += 1
             else:
                 # mixed resolutions in this chunk -> process individually
@@ -124,9 +117,9 @@ def main():
                     if use_fp16:
                         single = single.half()
                     out = model(single)[0].float()
-                    out_img = tensor_to_bgr_uint8(out)
+                    out_arr = tensor_to_npy(out)
                     out_name = os.path.join(args.output_dir, os.path.basename(p))
-                    cv2.imwrite(out_name, out_img)
+                    np.save(out_name, out_arr)
                     processed += 1
 
     t_end = time.time()

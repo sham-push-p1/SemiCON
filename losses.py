@@ -42,7 +42,7 @@ def gaussian_window(window_size, sigma, channels, device):
 
 class SSIMLoss(nn.Module):
     """Standard SSIM implemented via Gaussian-windowed local statistics."""
-    def __init__(self, window_size=11, sigma=1.5, channels=3):
+    def __init__(self, window_size=11, sigma=1.5, channels=1):
         super().__init__()
         self.window_size = window_size
         self.sigma = sigma

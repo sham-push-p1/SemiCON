@@ -1,19 +1,18 @@
 """
 Training script for the joint SR + denoising RestorationNet.
 
-Expected data layout (adjust `RestorationDataset` if yours differs):
+Real KLA data layout (single-channel .npy arrays):
 
-    data_root/
-        train/
-            gt/        512x512 (or 256x256) clean ground-truth images
-            degraded/  256x256 (or 128x128) noisy low-res inputs, matching filenames
-        val/
-            gt/
-            degraded/
+    raw_data/train/train/GT/000000.npy         256x256 float32, range [0,1]
+    raw_data/train/train/NoisyLR/000000.npy     128x128 float32, range can exceed [0,1]
+
+KLA only ships one "train" set (no separate val folder), so this script
+internally holds out a fraction of it for validation (--val_fraction).
 
 Usage:
-    python train.py --data_root /path/to/data --epochs 50 --scale 2 \
-        --out_dir ./checkpoints
+    python train.py --gt_dir raw_data/train/train/GT \
+                     --degraded_dir raw_data/train/train/NoisyLR \
+                     --epochs 50 --scale 2 --out_dir ./checkpoints
 """
 
 import argparse
@@ -21,11 +20,10 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms
-from PIL import Image
 
 from model import RestorationNet
 from losses import CombinedRestorationLoss
@@ -36,29 +34,53 @@ from losses import CombinedRestorationLoss
 # ---------------------------------------------------------------------------
 
 class RestorationDataset(Dataset):
-    """Loads paired (degraded_LR, clean_GT) images. Filenames must match across folders."""
+    """
+    Loads paired (degraded_LR, clean_GT) single-channel .npy arrays.
 
-    def __init__(self, root, split="train"):
-        self.gt_dir = Path(root) / split / "gt"
-        self.degraded_dir = Path(root) / split / "degraded"
+    Real KLA data layout (as extracted from their zips):
+        raw_data/train/train/GT/000000.npy        <- (256,256) float32, range [0,1]
+        raw_data/train/train/NoisyLR/000000.npy    <- (128,128) float32, range can exceed [0,1]
+                                                       due to multiplicative speckle noise
 
-        exts = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
-        self.filenames = sorted(
-            f.name for f in self.gt_dir.iterdir() if f.suffix.lower() in exts
-        )
-        if len(self.filenames) == 0:
-            raise RuntimeError(f"No images found in {self.gt_dir}")
+    Pairing is by matching filename (same index) across the GT and NoisyLR folders.
+    NOTE: values are loaded AS-IS (no clipping) -- the log-residual head in model.py
+    is specifically designed to handle NoisyLR values that exceed [0,1].
+    """
 
-        self.to_tensor = transforms.ToTensor()
+    def __init__(self, gt_dir, degraded_dir):
+        self.gt_dir = Path(gt_dir)
+        self.degraded_dir = Path(degraded_dir)
+
+        gt_files = {f.name for f in self.gt_dir.glob("*.npy")}
+        degraded_files = {f.name for f in self.degraded_dir.glob("*.npy")}
+        common = sorted(gt_files & degraded_files)
+
+        missing_gt = degraded_files - gt_files
+        missing_deg = gt_files - degraded_files
+        if missing_gt:
+            print(f"WARNING: {len(missing_gt)} NoisyLR files have no matching GT, skipped")
+        if missing_deg:
+            print(f"WARNING: {len(missing_deg)} GT files have no matching NoisyLR, skipped")
+
+        if len(common) == 0:
+            raise RuntimeError(
+                f"No matching filename pairs found between {self.gt_dir} and {self.degraded_dir}"
+            )
+
+        self.filenames = common
 
     def __len__(self):
         return len(self.filenames)
 
     def __getitem__(self, idx):
         name = self.filenames[idx]
-        gt = Image.open(self.gt_dir / name).convert("RGB")
-        degraded = Image.open(self.degraded_dir / name).convert("RGB")
-        return self.to_tensor(degraded), self.to_tensor(gt)
+        gt = np.load(self.gt_dir / name).astype(np.float32)
+        degraded = np.load(self.degraded_dir / name).astype(np.float32)
+
+        # (H, W) -> (1, H, W) single-channel tensors, values kept as-is (no clipping)
+        gt_t = torch.from_numpy(gt).unsqueeze(0)
+        degraded_t = torch.from_numpy(degraded).unsqueeze(0)
+        return degraded_t, gt_t
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +138,13 @@ def validate(model, loader, loss_fn, device):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data_root", type=str, required=True)
+    parser.add_argument("--gt_dir", type=str, required=True,
+                         help="e.g. raw_data/train/train/GT")
+    parser.add_argument("--degraded_dir", type=str, required=True,
+                         help="e.g. raw_data/train/train/NoisyLR")
+    parser.add_argument("--val_fraction", type=float, default=0.1,
+                         help="fraction of the train set held out for validation "
+                              "(KLA ships no separate val set)")
     parser.add_argument("--out_dir", type=str, default="./checkpoints")
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch_size", type=int, default=8)
@@ -128,6 +156,7 @@ def main():
     parser.add_argument("--lpips_warmup_epochs", type=int, default=3,
                          help="epochs of Charbonnier+SSIM only before enabling LPIPS")
     parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -135,14 +164,22 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
 
-    train_set = RestorationDataset(args.data_root, split="train")
-    val_set = RestorationDataset(args.data_root, split="val")
+    full_set = RestorationDataset(args.gt_dir, args.degraded_dir)
+    n_val = max(1, int(len(full_set) * args.val_fraction))
+    n_train = len(full_set) - n_val
+    generator = torch.Generator().manual_seed(args.seed)
+    train_set, val_set = torch.utils.data.random_split(
+        full_set, [n_train, n_val], generator=generator
+    )
+    print(f"dataset: {len(full_set)} total pairs -> {n_train} train / {n_val} val")
+
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
                                num_workers=args.num_workers, pin_memory=(device == "cuda"))
     val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False,
                              num_workers=args.num_workers, pin_memory=(device == "cuda"))
 
-    model = RestorationNet(in_channels=3, base_channels=args.base_channels, scale=args.scale).to(device)
+    # single-channel input/output (confirmed from actual KLA .npy data: (H,W) grayscale arrays)
+    model = RestorationNet(in_channels=1, base_channels=args.base_channels, scale=args.scale).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"model params: {n_params/1e6:.2f}M")
 

@@ -322,7 +322,7 @@ class RestorationNet(nn.Module):
     """
     def __init__(
         self,
-        in_channels=3,
+        in_channels=1,
         base_channels=48,
         cond_dim=32,
         struct_blocks=5,
@@ -385,11 +385,11 @@ if __name__ == "__main__":
     import gc
 
     for h, w in [(256, 256), (128, 128)]:
-        model = RestorationNet(in_channels=3, base_channels=48)
+        model = RestorationNet(in_channels=1, base_channels=48)
         n_params = sum(p.numel() for p in model.parameters())
 
         model.eval()
-        x = torch.rand(1, 3, h, w)
+        x = torch.rand(1, 1, h, w)
         with torch.no_grad():
             y = model(x)
         print(f"[eval]  input {tuple(x.shape)} -> output {tuple(y.shape)} | params: {n_params/1e6:.2f}M")
@@ -398,7 +398,7 @@ if __name__ == "__main__":
 
         # also test training mode (dense MoE path) with a smaller crop to keep memory sane on this box
         model.train()
-        x_small = torch.rand(1, 3, 64, 64)
+        x_small = torch.rand(1, 1, 64, 64)
         y_train = model(x_small)
         loss = y_train.mean()
         loss.backward()

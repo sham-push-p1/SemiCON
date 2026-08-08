@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Data and Checkpoints
+raw_data/
+checkpoints/
+data/
+*.npy
+*.pt
+*.pth
