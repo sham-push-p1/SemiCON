@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
+from tqdm import tqdm
 
 from model import RestorationNet
 from losses import CombinedRestorationLoss
@@ -47,7 +48,7 @@ class RestorationDataset(Dataset):
     is specifically designed to handle NoisyLR values that exceed [0,1].
     """
 
-    def __init__(self, gt_dir, degraded_dir):
+    def __init__(self, gt_dir, degraded_dir, cache_ram=True):
         self.gt_dir = Path(gt_dir)
         self.degraded_dir = Path(degraded_dir)
 
@@ -68,11 +69,24 @@ class RestorationDataset(Dataset):
             )
 
         self.filenames = common
+        self.cache_ram = cache_ram
+        if self.cache_ram:
+            print(f"Pre-loading {len(common)} image pairs into RAM for maximum training speed...")
+            self.cached_samples = []
+            for name in common:
+                gt = np.load(self.gt_dir / name).astype(np.float32)
+                degraded = np.load(self.degraded_dir / name).astype(np.float32)
+                gt_t = torch.from_numpy(gt).unsqueeze(0)
+                degraded_t = torch.from_numpy(degraded).unsqueeze(0)
+                self.cached_samples.append((degraded_t, gt_t))
+            print("Pre-loading complete.")
 
     def __len__(self):
         return len(self.filenames)
 
     def __getitem__(self, idx):
+        if self.cache_ram:
+            return self.cached_samples[idx]
         name = self.filenames[idx]
         gt = np.load(self.gt_dir / name).astype(np.float32)
         degraded = np.load(self.degraded_dir / name).astype(np.float32)
@@ -87,12 +101,13 @@ class RestorationDataset(Dataset):
 # Train / validate loops
 # ---------------------------------------------------------------------------
 
-def train_one_epoch(model, loader, loss_fn, optimizer, device, epoch, log_every=50):
+def train_one_epoch(model, loader, loss_fn, optimizer, device, epoch, total_epochs):
     model.train()
     running = {}
     t0 = time.time()
 
-    for step, (degraded, gt) in enumerate(loader):
+    pbar = tqdm(loader, desc=f"Epoch {epoch+1}/{total_epochs}", leave=True)
+    for step, (degraded, gt) in enumerate(pbar):
         degraded, gt = degraded.to(device), gt.to(device)
 
         optimizer.zero_grad(set_to_none=True)
@@ -105,14 +120,12 @@ def train_one_epoch(model, loader, loss_fn, optimizer, device, epoch, log_every=
         for k, v in logs.items():
             running[k] = running.get(k, 0.0) + v
 
-        if step % log_every == 0:
-            avg = {k: v / (step + 1) for k, v in running.items()}
-            print(f"  epoch {epoch} step {step}/{len(loader)} | " +
-                  " ".join(f"{k}={v:.4f}" for k, v in avg.items()))
+        avg = {k: v / (step + 1) for k, v in running.items()}
+        pbar.set_postfix({k: f"{v:.4f}" for k, v in avg.items()})
 
     elapsed = time.time() - t0
     avg = {k: v / len(loader) for k, v in running.items()}
-    print(f"[train] epoch {epoch} done in {elapsed:.1f}s | " +
+    print(f"[train] Epoch {epoch+1}/{total_epochs} done in {elapsed:.1f}s | " +
           " ".join(f"{k}={v:.4f}" for k, v in avg.items()))
     return avg
 
@@ -121,7 +134,8 @@ def train_one_epoch(model, loader, loss_fn, optimizer, device, epoch, log_every=
 def validate(model, loader, loss_fn, device):
     model.eval()
     running = {}
-    for degraded, gt in loader:
+    pbar = tqdm(loader, desc="Validation", leave=False)
+    for degraded, gt in pbar:
         degraded, gt = degraded.to(device), gt.to(device)
         pred = model(degraded)
         _, logs = loss_fn(pred, gt)
@@ -196,6 +210,11 @@ def main():
         start_epoch = ckpt["epoch"] + 1
         best_val = ckpt.get("best_val", best_val)
         print(f"resumed from {args.resume} at epoch {start_epoch}")
+        if "scheduler_state" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state"])
+        else:
+            for _ in range(start_epoch):
+                scheduler.step()
 
     for epoch in range(start_epoch, args.epochs):
         # LPIPS warmup: start with Charbonnier+SSIM only, then ramp in LPIPS
@@ -204,13 +223,14 @@ def main():
             w_charb=1.0, w_ssim=0.5, w_lpips=0.1, use_lpips=use_lpips_now, device=device
         )
 
-        train_one_epoch(model, train_loader, loss_fn, optimizer, device, epoch)
+        train_one_epoch(model, train_loader, loss_fn, optimizer, device, epoch, args.epochs)
         val_logs = validate(model, val_loader, loss_fn, device)
         scheduler.step()
 
         ckpt = {
             "model_state": model.state_dict(),
             "optimizer_state": optimizer.state_dict(),
+            "scheduler_state": scheduler.state_dict(),
             "epoch": epoch,
             "best_val": best_val,
             "args": vars(args),

@@ -1,0 +1,2 @@
+category,n,mean_ssim,mean_psnr,mean_lpips
+unknown,100,0.7503139489889145,28.266259335871272,nan

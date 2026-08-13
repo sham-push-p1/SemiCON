@@ -299,6 +299,7 @@ class LogResidualHead(nn.Module):
         anchor = anchor.clamp(min=0.0)  # avoid log of negatives
 
         log_residual = self.to_residual(feat)
+        log_residual = log_residual.clamp(-8.0, 8.0)  # clamp to prevent exp() overflow and 0*inf NaN backprop
         out = torch.exp(torch.log(anchor + self.eps) + log_residual) - self.eps
         out = out.clamp(0.0, 1.0)
         return out
